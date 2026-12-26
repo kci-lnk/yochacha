@@ -141,6 +141,21 @@ pub(crate) async fn discard_staged(app: &App, v: &str) {
     }
 }
 
+// A stopped fnOS attempt can leave one bundle per in-flight image. Only
+// reclaim its own journalled, unpublished objects, even after a lost COMMIT.
+pub(crate) async fn discard_abandoned(app: &App, ids: &[String]) {
+    let unused = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM staging WHERE id IN (SELECT value FROM json_each(?))
+         AND NOT EXISTS(SELECT 1 FROM variants v WHERE v.id=staging.id)",
+    )
+    .bind(serde_json::json!(ids).to_string())
+    .fetch_all(&app.db)
+    .await;
+    if let Ok(unused) = unused {
+        discard_many(app, &unused).await;
+    }
+}
+
 pub(crate) async fn discard(app: &App, v: &str) -> Result<()> {
     let _hold = app.backup.unlink.read().await;
     app.store.delete(v).await?;
@@ -172,6 +187,30 @@ async fn forget_batch(app: &App, ids: &[&str]) -> Result<()> {
 }
 
 pub async fn stage(app: &App, v: &str, key: Option<Key>) -> Result<yo_storage::Writer> {
+    let writer = open_writer(app, v, key).await?;
+    sqlx::query("INSERT INTO staging VALUES(?)")
+        .bind(v)
+        .execute(&app.db)
+        .await?;
+    Ok(writer)
+}
+
+pub(crate) async fn stage_import(
+    app: &App,
+    v: &str,
+    key: Option<Key>,
+) -> Result<yo_storage::Writer> {
+    let writer = open_writer(app, v, key).await?;
+    let (_guard, mut tx) = app.import_write("fnos.stage").await?;
+    sqlx::query("INSERT INTO staging VALUES(?)")
+        .bind(v)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(writer)
+}
+
+async fn open_writer(app: &App, v: &str, key: Option<Key>) -> Result<yo_storage::Writer> {
     app.media_activity.record(1);
     let writer = app.store.write(v, key).await?;
     #[cfg(unix)]
@@ -180,10 +219,6 @@ pub async fn stage(app: &App, v: &str, key: Option<Key>) -> Result<yo_storage::W
     } else {
         writer
     };
-    sqlx::query("INSERT INTO staging VALUES(?)")
-        .bind(v)
-        .execute(&app.db)
-        .await?;
     Ok(writer)
 }
 

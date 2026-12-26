@@ -27,7 +27,7 @@ pub(crate) async fn open_library(
         .busy_timeout(std::time::Duration::from_secs(10));
     let db = SqlitePoolOptions::new()
         .max_connections(6)
-        .connect_with(config)
+        .connect_with(config.clone())
         .await?;
     stage.next("数据库迁移");
     let mut tx = db.begin().await?;
@@ -63,6 +63,7 @@ pub(crate) async fn open_library(
         sessions: Default::default(),
         grants: Default::default(),
         gate: Mutex::new(()),
+        writes: crate::state::Writes::new(config),
         resources,
         zip_backfill: Default::default(),
         reading_skips: Default::default(),

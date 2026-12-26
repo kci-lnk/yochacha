@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import {
+  ApiError,
+  listCreators,
+  listStudios,
   createCreator,
   createStudio,
   renameStudio,
@@ -8,7 +11,8 @@ import {
   deleteCreator,
   type Creator,
 } from "@yochacha/api-client";
-import { computed, onUnmounted, ref } from "vue";
+import { computed, onUnmounted, ref, watch } from "vue";
+import { checkedWrite, useSlowWrite } from "../../shared/writeFeedback";
 import {
   Notice,
   Button,
@@ -22,6 +26,7 @@ import {
   Check,
   Trash2,
 } from "@yochacha/ui";
+import { errorKey } from "../../messages";
 import { useAction } from "../../shared/useAction";
 import {
   picture,
@@ -46,6 +51,66 @@ const crop = ref<{ slot: Slot; photo: Picture }>();
 const { run, busy, error } = useAction();
 const picker = ref<HTMLInputElement>();
 const confirm = ref<"discard" | "remove">();
+const slow = useSlowWrite(busy);
+const pending = ref(!!creator?.pending);
+const linked = ref(!!creator?.count);
+const released = ref(false);
+const outdated = ref("");
+const blocked = computed(
+  () =>
+    outdated.value ||
+    (linked.value
+      ? "此目录已关联作品集，无法移除"
+      : pending.value
+        ? "有未完成的导入正在使用此目录，请解除占用后再移除"
+        : ""),
+);
+const controller = new AbortController();
+onUnmounted(() => controller.abort());
+async function checkDirectory() {
+  const { items } = props.studio
+    ? await listStudios(controller.signal)
+    : await listCreators({}, controller.signal);
+  if (!creator) {
+    if (items.some((item) => item.name === name.value.trim()))
+      return "已找到同名记录，请核对资料后再操作";
+    return;
+  }
+  const current = items.find((item) => item.id === creator.id);
+  if (!current) outdated.value = "目录不可用，请刷新后再试";
+  else if (current.profile.revision !== profile?.revision)
+    outdated.value = "资料已变更，请刷新后再试";
+  else {
+    const occupied = pending.value || linked.value;
+    linked.value = current.count > 0;
+    pending.value = !!current.pending;
+    released.value = occupied && !linked.value && !pending.value;
+  }
+  return outdated.value || undefined;
+}
+// Refresh only the references. Never overwrite names, crop data or the
+// revision the user originally saw and never reissue a DELETE from a timer.
+watch(
+  () =>
+    creator?.count === 0 && (pending.value || linked.value) && !outdated.value,
+  (occupied, _, cleanup) => {
+    if (!occupied) return;
+    let checking = false;
+    const timer = setInterval(async () => {
+      if (checking || busy.value || document.hidden) return;
+      checking = true;
+      try {
+        await checkDirectory();
+      } catch {
+        /* Keep the last known state on a read failure. */
+      } finally {
+        checking = false;
+      }
+    }, 3000);
+    cleanup(() => clearInterval(timer));
+  },
+  { immediate: true },
+);
 const urls = new Set<string>();
 let slot: Slot = "avatar";
 function choose(next: Slot) {
@@ -110,15 +175,20 @@ function save() {
       background: await change(images.value.background, profile?.background),
     };
     if (creator) {
-      await (props.studio ? renameStudio : renameCreator)({
-        id: creator.id,
-        body,
-      });
+      await checkedWrite(
+        () =>
+          (props.studio ? renameStudio : renameCreator)({
+            id: creator.id,
+            body,
+          }),
+        checkDirectory,
+      );
       emit("done", creator.id);
     } else {
-      const result = await (props.studio ? createStudio : createCreator)({
-        body,
-      });
+      const result = await checkedWrite(
+        () => (props.studio ? createStudio : createCreator)({ body }),
+        checkDirectory,
+      );
       emit("done", result.id);
     }
   });
@@ -128,12 +198,26 @@ function remove() {
     emit("close");
     return;
   }
-  if (!creator || !profile || confirm.value !== "remove") return;
+  if (!creator || !profile || confirm.value !== "remove" || blocked.value)
+    return;
   void run(async () => {
-    await (props.studio ? deleteStudio : deleteCreator)({
-      id: creator.id,
-      query: { revision: profile.revision },
-    });
+    try {
+      await checkedWrite(
+        () =>
+          (props.studio ? deleteStudio : deleteCreator)({
+            id: creator.id,
+            query: { revision: profile.revision },
+          }),
+        checkDirectory,
+      );
+    } catch (e) {
+      if (!(e instanceof ApiError) || e.status !== 409) throw e;
+      if (e.code === "directory_pending") pending.value = true;
+      else if (e.code === "directory_used") linked.value = true;
+      else outdated.value = errorKey(e.message);
+      await checkDirectory().catch(() => undefined);
+      return;
+    }
     emit("done");
   });
 }
@@ -250,12 +334,26 @@ function remove() {
           </div>
         </fieldset>
         <small>{{ $t("图片仅自己可见。未设置头像时显示名称首字。") }}</small>
-        <Notice v-if="error" tone="error">{{ $t(error) }}</Notice>
+        <Notice v-if="!confirm && (error || outdated)" tone="error">{{
+          $t(error || outdated)
+        }}</Notice>
+        <Notice v-else-if="!confirm && slow">{{
+          $t("正在等待保存结果，请勿重复提交")
+        }}</Notice>
+        <Notice
+          v-else-if="!confirm && creator?.count === 0 && blocked"
+          tone="warning"
+        >
+          {{ $t(blocked) }}
+        </Notice>
+        <Notice v-else-if="!confirm && released" tone="success">
+          {{ $t("目录状态已更新，请重新确认移除") }}
+        </Notice>
         <div class="profile-actions inline">
           <Button
             v-if="creator?.count === 0"
             class="remove"
-            :disabled="busy"
+            :disabled="busy || !!blocked"
             variant="ghost"
             @click="
               error = '';
@@ -284,7 +382,12 @@ function remove() {
       :confirm-label="$t(confirm === 'discard' ? '放弃修改' : '移除空目录')"
       :trash="confirm === 'remove'"
       :busy="busy"
-      :error="confirm === 'remove' && error ? $t(error) : undefined"
+      :disabled="confirm === 'remove' && !!blocked"
+      :error="
+        confirm === 'remove' && (blocked || error)
+          ? $t(blocked || error)
+          : undefined
+      "
       @cancel="confirm = undefined"
       @confirm="remove"
     >
@@ -297,6 +400,15 @@ function remove() {
           )
         }}
       </p>
+      <small v-if="slow" role="status">{{
+        $t("正在等待移除结果，请勿重复提交")
+      }}</small>
+      <Notice
+        v-if="confirm === 'remove' && released && !busy && !blocked && !error"
+        tone="success"
+      >
+        {{ $t("目录状态已更新，请重新确认移除") }}
+      </Notice>
     </ConfirmDialog>
   </Modal>
 </template>

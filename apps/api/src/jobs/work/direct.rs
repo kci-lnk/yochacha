@@ -18,12 +18,12 @@ pub(crate) async fn prepare(
     app: &App,
     g: &Grant,
     a: &str,
-    mime: &str,
-    input: (Bytes, Arc<Reservation>),
+    input: (&str, Bytes, Arc<Reservation>),
     settings: ImageSettings,
     trace: Arc<crate::jobs::Trace>,
+    abandoned: &std::sync::Mutex<Vec<String>>,
 ) -> Result<()> {
-    let (data, memory) = input;
+    let (mime, data, memory) = input;
     let size = data.len() as u64;
     let task = Task {
         trace: Some(trace),
@@ -72,8 +72,12 @@ pub(crate) async fn prepare(
         let mut bundle = Vec::new();
         for (purpose, format, bytes) in files {
             task.stage(crate::jobs::JobStage::Writing);
-            let (v, wrapped, mut writer) = task.writer().await?;
+            g.check()?;
+            let v = crate::state::id();
+            let (key, wrapped) = objects::new_file(a, &v, g.key.as_ref())?;
+            let mut writer = objects::stage_import(app, &v, key).await?;
             staged.push(v.clone());
+            g.check()?;
             writer.push(bytes).await?;
             let digest = writer.checksum();
             let obj = Object {
@@ -91,9 +95,8 @@ pub(crate) async fn prepare(
             }
             bundle.push((purpose, format, obj, digest));
         }
-        let _gate = app.gate.lock().await;
+        let (_guard, mut tx) = app.import_write("fnos.ready").await?;
         g.check()?;
-        let mut tx = app.transaction().await?;
         sqlx::query(
             "UPDATE assets SET original_size=?,width=?,height=?,duration=0
              WHERE id=? AND owner=? AND visible=0 AND original_size IS NULL RETURNING id",
@@ -138,15 +141,15 @@ pub(crate) async fn prepare(
             .execute(&mut *tx)
             .await?;
         g.check()?;
-        tx.commit().await?;
-        Ok(())
+        crate::imports::fnos::Publication::Image(a)
+            .confirm(app, tx.commit().await)
+            .await
     }
     .await;
     if result.is_err() {
-        // An uncertain COMMIT must never cause a referenced object to be unlinked.
-        for v in staged {
-            objects::discard_staged(app, &v).await;
-        }
+        // The worker drains these after releasing codec resources. Check
+        // publication first, even if the failing operation was COMMIT.
+        abandoned.lock().unwrap().extend(staged);
     }
     result
 }

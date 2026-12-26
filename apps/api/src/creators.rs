@@ -22,6 +22,8 @@ struct Creator {
     id: String,
     name: String,
     count: i64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pending: bool,
     profile: Profile,
 }
 
@@ -58,6 +60,7 @@ async fn list(
                 id: r.get("id"),
                 name: r.get("name"),
                 count: r.get("n"),
+                pending: r.get("pending"),
                 profile: Profile::read(r),
             })
             .collect(),

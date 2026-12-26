@@ -22,6 +22,8 @@ struct Studio {
     id: String,
     name: String,
     count: i64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pending: bool,
     profile: Profile,
 }
 #[derive(utoipa::ToSchema, serde::Serialize)]
@@ -38,6 +40,7 @@ async fn list(State(app): State<App>, u: User) -> Reply<Studios> {
                 id: r.get("id"),
                 name: r.get("name"),
                 count: r.get("n"),
+                pending: r.get("pending"),
                 profile: Profile::read(r),
             })
             .collect(),

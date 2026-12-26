@@ -27,9 +27,8 @@ pub(super) async fn process(
         p.check()?;
         // Discard only this still-unsubmitted bundle. Leave its identity
         // and original ordinal intact for an explicit retry.
-        let gate = app.gate.lock().await;
+        let (gate, mut tx) = app.import_write("image.retire").await?;
         p.check()?;
-        let mut tx = app.transaction().await?;
         // Record failure in the same transaction as retirement. A restart
         // must not silently read the NAS again before an explicit retry.
         sqlx::query("UPDATE fnos_items SET reason='输出验证失败' WHERE task=? AND asset=? AND submitted=0 RETURNING asset")
@@ -66,5 +65,14 @@ pub(super) async fn process(
     let Some(("image", mime)) = upload::detect(&data[..data.len().min(4096)]) else {
         return Err(bad("暂不支持此文件格式"));
     };
-    jobs::direct::prepare(app, &g, a, mime, (data, memory), settings, trace).await
+    jobs::direct::prepare(
+        app,
+        &g,
+        a,
+        (mime, data, memory),
+        settings,
+        trace,
+        &p.abandoned,
+    )
+    .await
 }

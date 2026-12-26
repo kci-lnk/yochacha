@@ -68,7 +68,8 @@ pub(super) async fn create(
     u: User,
     Json(e): Json<Create>,
 ) -> Reply<Created> {
-    let mut tx = app.transaction().await?;
+    let (_guard, mut tx) = app.manual_write("collection.create").await?;
+    u.check()?;
     let studio =
         studios::resolve(&mut tx, &u.id, e.studio_id.as_deref(), e.studio.as_deref()).await?;
     let inputs = match (e.creator, e.creators) {
@@ -137,7 +138,8 @@ pub(super) async fn edit(
     Path(cid): Path<String>,
     Json(e): Json<Edit>,
 ) -> Result<Json<Success>> {
-    let mut tx = app.transaction().await?;
+    let (_guard, mut tx) = app.manual_write("collection.edit").await?;
+    u.check()?;
     let (revision, old): (i64, Option<String>) =
         sqlx::query_as("SELECT revision,cover FROM collections WHERE id=? AND owner=?")
             .bind(&cid)

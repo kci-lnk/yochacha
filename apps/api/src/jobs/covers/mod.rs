@@ -1,6 +1,6 @@
 //! 只在有所有者会话时补算。跨批次只保留小型特征，不保留密钥或解码帧。
 use crate::auth::User;
-use crate::http::error::{Reply, Result, Success, ok};
+use crate::http::error::{BUSY, Reply, Result, Success, ok};
 use crate::jobs::work;
 use crate::objects;
 use crate::state::App;
@@ -80,6 +80,10 @@ impl Worker {
                 tracing::warn!("旧预览将在下次启动清理")
             }
         }
+        // Defer optional thumbnail work until the importer can write again.
+        if app.fnos.waiting_for_database() {
+            return Ok(false);
+        }
         // 队列属于账号。每轮只选一个有效会话，下一轮重新检查授权。
         let users: Vec<_> = {
             let sessions = app.sessions.read().await;
@@ -136,6 +140,7 @@ impl Worker {
                 match assess(app, &u, &r).await {
                     Ok(true) => self.retired.push(v.to_owned()),
                     Ok(false) => (),
+                    Err(BUSY) => return Err(BUSY),
                     Err(_) if u.check().is_ok() => {
                         sqlx::query("UPDATE cover_analysis SET phase='failed' WHERE thumb=?")
                             .bind(v)
@@ -185,6 +190,7 @@ impl Worker {
         match b.advance(app, u).await {
             Ok(false) => self.batch = Some(b),
             Ok(true) => pulse(app, u),
+            Err(BUSY) => return Err(BUSY),
             Err(_) if u.check().is_ok() => {
                 sqlx::query("UPDATE cover_queue SET failed=1 WHERE collection=?1 AND EXISTS (SELECT 1 FROM collections WHERE id=?1 AND revision=?2 AND owner=?3)").bind(&b.collection).bind(b.revision).bind(&u.id).execute(&app.db).await?;
                 pulse(app, u)

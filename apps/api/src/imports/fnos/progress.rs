@@ -40,6 +40,9 @@ pub(super) struct FnosTask {
     state: String,
     created: i64,
     expires: i64,
+    /// Start of the current database wait. Authorization is never extended.
+    #[serde(rename = "databaseWaitSince", skip_serializing_if = "Option::is_none")]
+    database_wait_since: Option<i64>,
     total: i64,
     submitted: i64,
     /// Compatibility subtotal of copied sources and prepared direct images.
@@ -119,8 +122,13 @@ pub(super) async fn page(
         let mut error: Option<String> = row.get("error");
         if state == "running" {
             if let Some(msg) = app.fnos.unsaved.lock().unwrap().get(&id) {
-                error = Some((*msg).into());
-                state = "blocked".into();
+                error = msg.map(String::from);
+                state = if error.is_some() {
+                    "blocked"
+                } else {
+                    "waiting"
+                }
+                .into();
             }
         } else if state == "waiting" && error.is_some() {
             // Older builds persisted all task-level failures as waiting.
@@ -231,7 +239,18 @@ pub(super) async fn page(
                 }
             }
         }
+        let database_wait_since = if state == "running" {
+            app.fnos
+                .running
+                .lock()
+                .unwrap()
+                .get(&id)
+                .and_then(|r| r.waiting_since)
+        } else {
+            None
+        };
         tasks.push(FnosTask {
+            database_wait_since,
             stages,
             id,
             title: row.get("title"),

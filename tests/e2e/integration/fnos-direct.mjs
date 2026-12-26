@@ -234,6 +234,14 @@ async function run(encrypted, legacy) {
     assert.equal(refused.cause, "other");
     assert.equal(refused.submitted, 0);
     assert.equal(refused.error, "共享范围已变化，请重新确认");
+    const target = "collections/" + album.id;
+    const protectedTarget = await a(
+      target + "?deleteExclusiveAtRevision=" + (await a(target)).revision,
+      undefined,
+      "DELETE",
+      409,
+    );
+    assert.equal(protectedTarget.code, "conflict");
     await a("fnos/imports/" + append, undefined, "DELETE");
     assert.equal(value("SELECT count(*) FROM fnos_ready"), 0);
     assert.equal(value("SELECT count(*) FROM assets WHERE visible=1"), count);

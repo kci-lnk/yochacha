@@ -1,6 +1,6 @@
 use crate::auth::User;
 use crate::http::error::{Reply, Result, Success, conflict, ok};
-use crate::objects::discard;
+use crate::objects::discard_many;
 use crate::state::{App, Tx};
 use axum::extract::{Path, Query, State};
 use serde::Deserialize;
@@ -24,8 +24,8 @@ pub(super) async fn remove_collection(
     Path(cid): Path<String>,
     Query(options): Query<Options>,
 ) -> Reply {
-    let gate = app.gate.lock().await;
-    let mut tx = app.transaction().await?;
+    let (gate, mut tx) = app.manual_write("collection.delete").await?;
+    u.check()?;
     let revision =
         sqlx::query_scalar::<_, i64>("SELECT revision FROM collections WHERE id=? AND owner=?")
             .bind(&cid)
@@ -37,11 +37,13 @@ pub(super) async fn remove_collection(
     }
     if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM collection_items i
-            JOIN assets a ON a.id=i.asset WHERE i.collection=? AND a.visible=0)",
+            JOIN assets a ON a.id=i.asset WHERE i.collection=?1 AND a.visible=0
+            UNION ALL SELECT 1 FROM imports b JOIN assets a ON a.batch=b.id
+            WHERE b.owner=?2 AND b.state='open' AND a.grouping GLOB 'existing:*' AND a.grouping='existing:'||?1)",
     )
-    .bind(&cid)
+    .bind(&cid).bind(&u.id)
     .fetch_one(&mut *tx)
-    .await?
+    .await? || crate::imports::pending_destination(&mut tx, &u.id, &cid).await?
     {
         return Err(conflict(
             "作品集还有未完成的导入，请先在处理任务中完成或放弃",
@@ -62,10 +64,14 @@ pub(super) async fn remove_collection(
     tx.commit().await?;
     drop(gate);
     // 先提交可恢复的清理记录，文件删除中断时由启动恢复重试。
-    for v in objects {
-        if discard(&app, &v).await.is_err() {
-            tracing::warn!("Deferred collection object cleanup until restart");
-        }
+    let started = std::time::Instant::now();
+    discard_many(&app, &objects).await;
+    if started.elapsed().as_millis() >= 500 {
+        tracing::info!(
+            files = objects.len(),
+            cleanup_ms = started.elapsed().as_millis() as u64,
+            "collection cleanup"
+        );
     }
     ok()
 }

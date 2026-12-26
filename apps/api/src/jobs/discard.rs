@@ -94,9 +94,8 @@ pub(super) async fn legacy(State(app): State<App>, u: User, Path(batch): Path<St
 }
 
 async fn apply(app: App, u: User, batch: String, plan: Option<DiscardPlan>) -> Reply {
-    let gate = app.gate.lock().await;
+    let (gate, mut tx) = app.manual_write("jobs.discard").await?;
     u.check()?;
-    let mut tx = app.transaction().await?;
     let assets = eligible(&mut tx, &u.id, &batch, plan.as_ref().is_some_and(|p| p.all)).await?;
     if let Some(plan) = plan {
         let seen: HashSet<_> = plan.assets.into_iter().collect();

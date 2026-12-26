@@ -42,9 +42,8 @@ pub(super) async fn assess(app: &App, u: &User, r: &SqliteRow) -> Result<bool> {
             ("video", false) => "sample",
             _ => "ready",
         };
-        let _gate = app.gate.lock().await;
+        let (_guard, mut tx) = app.import_write("cover.assess").await?;
         u.check()?;
-        let mut tx = app.transaction().await?;
         record(&mut tx, v, a, next).await?;
         tx.commit().await?;
         return Ok(false);
@@ -90,9 +89,8 @@ impl Selection {
             return Ok(false);
         }
         let best = cover::rank(&self.items, self.current.as_deref());
-        let _gate = app.gate.lock().await;
+        let (_guard, mut tx) = app.import_write("cover.select").await?;
         u.check()?;
-        let mut tx = app.transaction().await?;
         // 成员变动、切到手选或删除作品时，丢弃过时计算。
         let changed=sqlx::query("DELETE FROM cover_queue WHERE collection=?1 AND EXISTS(SELECT 1 FROM collections WHERE id=?1 AND owner=?2 AND revision=?3 AND cover IS NULL)")
             .bind(&self.collection).bind(&u.id).bind(self.revision).execute(&mut *tx).await?;

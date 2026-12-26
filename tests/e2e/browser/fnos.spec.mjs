@@ -369,13 +369,59 @@ test("fnOS 同名任务按 ID 展开，区分数据库中断和处理授权", as
     INSERT INTO jobs(asset,state,updated)
       SELECT id,CASE WHEN position<=1367 THEN 'done' ELSE 'waiting' END,1 FROM assets WHERE batch='first-a';
     COMMIT;`);
+    let phase = "busy";
+    await page.route("**/api/fnos/imports?*", async (route) => {
+      if (phase === "original") return route.continue();
+      if (phase === "offline") return route.abort("failed");
+      const response = await route.fetch();
+      const json = await response.json();
+      const item = json.items.find((t) => t.id === "first");
+      if (item && phase !== "original") {
+        item.state = "running";
+        item.error = null;
+        if (phase === "busy")
+          item.databaseWaitSince = Math.floor(Date.now() / 1000) - 65;
+      }
+      await route.fulfill({ response, json });
+    });
     await page.goto(s.base);
     await page
       .getByRole("button", { name: "处理任务", exact: true })
       .first()
       .click();
-    await page.setViewportSize({ width: 375, height: 740 });
     const rows = page.locator(".nas article");
+    await expect(rows.first()).toContainText("正在等待数据库");
+    await expect(rows.last()).not.toContainText("正在等待数据库");
+    await page.setViewportSize({ width: 375, height: 740 });
+    await expect(rows.first()).toContainText("已等待超过 1 分钟");
+    await expect(rows.first()).toContainText("已完成 1,367 / 9,258");
+    await expect(
+      rows.first().getByRole("button", { name: "暂停导入" }),
+    ).toBeEnabled();
+    await expect(
+      rows.first().getByRole("button", { name: "取消导入", exact: true }),
+    ).toBeEnabled();
+    // A failed pause must not freeze progress or get retried by polling.
+    let pauses = 0;
+    await page.route("**/api/fnos/imports/first/pause", async (route) => {
+      pauses++;
+      await route.fulfill({
+        status: 503,
+        json: {
+          code: "write_timeout",
+          message: "等待写入超时，本次操作未执行，请重试",
+        },
+      });
+    });
+    await rows.first().getByRole("button", { name: "暂停导入" }).click();
+    await expect(page.locator(".nas")).toContainText("本次操作未执行");
+    phase = "offline";
+    await expect(page.locator(".nas")).toContainText("连接中断");
+    phase = "resumed";
+    await expect(rows.first()).toContainText("处理中…");
+    expect(pauses).toBe(1);
+    await expect(rows.first()).not.toContainText("自动继续");
+    phase = "original";
     await expect(rows).toHaveCount(2);
     await expect(page.locator(".batch-row")).toHaveCount(0);
     const t = rows.first();

@@ -3,6 +3,8 @@ mod image;
 mod input;
 mod paths;
 mod progress;
+mod publication;
+pub(crate) use publication::Publication;
 mod tasks;
 mod worker;
 use crate::{
@@ -47,13 +49,14 @@ pub(crate) struct Runtime {
     tokens: Mutex<HashMap<String, CancellationToken>>,
     running: Mutex<HashMap<String, Running>>,
     // A full or locked database may reject the final state update itself.
-    unsaved: Mutex<HashMap<String, &'static str>>,
+    unsaved: Mutex<HashMap<String, Option<&'static str>>>,
     active_inputs: Mutex<HashMap<String, String>>,
     scanning: Semaphore,
     copying: Semaphore,
     reads: Arc<tokio::sync::RwLock<()>>,
 }
 struct Running {
+    waiting_since: Option<i64>,
     cancel: CancellationToken,
     finished: CancellationToken,
 }
@@ -72,6 +75,13 @@ impl Default for Runtime {
     }
 }
 impl Runtime {
+    pub(crate) fn waiting_for_database(&self) -> bool {
+        self.running
+            .lock()
+            .unwrap()
+            .values()
+            .any(|task| task.waiting_since.is_some())
+    }
     pub(crate) fn active_tasks(&self) -> Vec<String> {
         self.running.lock().unwrap().keys().cloned().collect()
     }
@@ -129,12 +139,14 @@ impl Drop for Active<'_> {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Permit {
     pub owner: String,
     pub task: String,
     pub encrypted: bool,
     pub cancel: CancellationToken,
-    pub keys: HashMap<String, Option<yo_crypto::Key>>,
+    pub keys: Arc<HashMap<String, Option<yo_crypto::Key>>>,
+    pub abandoned: Arc<Mutex<Vec<String>>>,
     end: i64,
     deadline: tokio::time::Instant,
     epoch: i64,
@@ -333,7 +345,8 @@ mod tests {
             task: "t".into(),
             encrypted: false,
             cancel: CancellationToken::new(),
-            keys: HashMap::new(),
+            keys: Default::default(),
+            abandoned: Default::default(),
             end: now() + 3600,
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(2),
             epoch: 1,
@@ -367,6 +380,88 @@ mod tests {
         semaphore.add_permits(1);
         assert!(p.wait(&app, semaphore.acquire()).await.is_err());
         assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn writer_wait_releases_resources_and_obeys_stop_expiry_and_maintenance() {
+        use crate::{backup::Control, bootstrap::open_library};
+        use futures_util::FutureExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let control = Control::init(root.into(), root.join("objects"), Default::default())
+            .await
+            .unwrap();
+        let app = open_library(control, false).await.unwrap();
+        tokio::time::pause();
+        for action in ["stop", "expire", "maintenance"] {
+            let p = test_permit();
+            let mut waiting = std::pin::pin!(worker::wait_for_writer(&app, &p));
+            assert!(waiting.as_mut().now_or_never().is_none());
+            assert!(app.gate.try_lock().is_ok());
+            assert!(app.backup.access.try_write().is_ok());
+            assert_eq!(app.fnos.copying.available_permits(), 2);
+            match action {
+                "stop" => p.cancel.cancel(),
+                "expire" => tokio::time::advance(std::time::Duration::from_secs(3)).await,
+                _ => app.backup.pause_for_test(),
+            }
+            if action == "maintenance" {
+                assert_eq!(
+                    waiting.await.unwrap_err(),
+                    crate::http::error::conflict("恢复期间暂停上传")
+                );
+            } else {
+                assert_eq!(waiting.await.unwrap_err(), expired());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_retry_the_final_state_and_never_override_a_pause() {
+        use crate::{backup::Control, bootstrap::open_library};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let control = Control::init(root.into(), root.join("objects"), Default::default())
+            .await
+            .unwrap();
+        let app = open_library(control, false).await.unwrap();
+        let mut p = test_permit();
+        p.deadline += std::time::Duration::from_secs(30);
+        sqlx::raw_sql("INSERT INTO users(id,username,hash,admin,first_login) VALUES('u','owner','',1,0);
+            INSERT INTO fnos_tasks(id,owner,request,created,expires,state,total) VALUES('t','u','r',1,100,'running',1);")
+            .execute(&app.db).await.unwrap();
+        let lock = app.transaction().await.unwrap();
+        let save = worker::persist(&app, &p, "partial", None);
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(app.gate.try_lock().is_ok());
+            lock.rollback().await.unwrap();
+        };
+        tokio::join!(save, release).0.unwrap();
+        let state = || {
+            sqlx::query_scalar::<_, String>("SELECT state FROM fnos_tasks WHERE id='t'")
+                .fetch_one(&app.db)
+        };
+        assert_eq!(state().await.unwrap(), "partial");
+        sqlx::query("UPDATE fnos_tasks SET state='paused'")
+            .execute(&app.db)
+            .await
+            .unwrap();
+        worker::persist(&app, &p, "partial", None).await.unwrap();
+        assert_eq!(state().await.unwrap(), "paused");
+        sqlx::query("UPDATE fnos_tasks SET state='done'")
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let lock = app.transaction().await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            worker::persist(&app, &p, "done", None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        lock.rollback().await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

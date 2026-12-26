@@ -74,7 +74,10 @@ pub(super) async fn receive(
     let result = write_source(app, &u, a, body, asset, &v).await;
     // An interrupted write can leave a journal entry. Never remove a published object.
     if result.is_err() {
-        crate::objects::discard_staged(app, &v).await;
+        match u {
+            super::Access::Remote(p) => p.abandoned.lock().unwrap().push(v),
+            super::Access::Local(_) => crate::objects::discard_staged(app, &v).await,
+        }
     }
     result
 }
@@ -89,7 +92,11 @@ async fn write_source(
 ) -> Reply {
     let k = u.key(a, asset.get("wrapped"))?;
     let (fk, envelope) = new_file(a, v, k.as_ref())?;
-    let mut writer = stage(app, v, fk).await?;
+    let mut writer = if u.task().is_some() {
+        crate::objects::stage_import(app, v, fk).await?
+    } else {
+        stage(app, v, fk).await?
+    };
     let mut data = std::pin::pin!(body);
     let mut head = Vec::new();
     let mut count = 0_u64;
@@ -130,7 +137,12 @@ async fn write_source(
     let digest = writer.checksum();
     writer.finish().await?;
     u.check()?;
-    let mut tx = app.import_transaction(u.task(), "copy").await?;
+    let (_guard, mut tx) = if u.task().is_some() {
+        let (guard, tx) = app.import_write("fnos.copy").await?;
+        (Some(guard), tx)
+    } else {
+        (None, app.transaction().await?)
+    };
     u.check()?;
     sqlx::query("UPDATE assets SET original_size=? WHERE id=? AND visible=0 AND original_size IS NULL RETURNING id").bind(count as i64).bind(a).fetch_one(&mut *tx).await?;
     sqlx::query(
@@ -150,6 +162,12 @@ async fn write_source(
         .await?;
     u.check()?;
     published(&mut tx, v).await?;
-    tx.commit().await?;
+    if u.task().is_some() {
+        super::fnos::Publication::Source(v)
+            .confirm(app, tx.commit().await)
+            .await?;
+    } else {
+        tx.commit().await?;
+    }
     ok()
 }

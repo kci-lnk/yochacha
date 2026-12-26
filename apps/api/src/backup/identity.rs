@@ -41,6 +41,7 @@ pub(super) async fn retire(app: &App) {
     for (_, grant) in app.grants.write().await.drain() {
         grant.cancel.cancel();
     }
+    app.writes.close().await;
     app.db.close().await;
     #[cfg(windows)]
     app.store.close().await;

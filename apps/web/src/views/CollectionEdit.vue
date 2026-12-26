@@ -4,6 +4,7 @@ import PrivacyButton from "../shared/PrivacyButton.vue";
 import CategoryField from "../shared/CategoryField.vue";
 provideCategories();
 import { provideCategories } from "../shared/categories";
+import { useSlowWrite } from "../shared/writeFeedback";
 import { issueLabel } from "../shared/format";
 import { translate } from "../locale";
 import CreditsField from "../features/creators/CreditsField.vue";
@@ -316,6 +317,9 @@ function confirmPanel() {
       return closePanel(true);
   }
 }
+const slowDissolve = useSlowWrite(
+  computed(() => busy.value && panel.value === "dissolve"),
+);
 const dissolveRevision = ref<number>();
 const changedSinceReview = computed(
   () =>
@@ -412,7 +416,7 @@ watch(panel, async (next) => {
         >
       </div>
     </header>
-    <div v-if="cause" class="problem row">
+    <div v-if="cause && panel !== 'dissolve'" class="problem row">
       <Notice tone="error">
         {{ partial ? $t("部分更改已保存，剩余更改仍在本页。") + " " : ""
         }}{{ $t(cause) }}
@@ -664,6 +668,9 @@ watch(panel, async (next) => {
           }}
         </p>
         <p v-else>{{ $t("本页尚未保存的资料、封面和作品变更将丢失。") }}</p>
+        <small v-if="slowDissolve" role="status">{{
+          $t("正在等待移除结果，请勿重复提交")
+        }}</small>
       </div>
     </ConfirmDialog>
   </div>

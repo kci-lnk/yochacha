@@ -51,8 +51,11 @@ impl IntoResponse for Error {
             Error(StatusCode::UNAUTHORIZED, _) => "session",
             Error(StatusCode::FORBIDDEN, _) => "forbidden",
             Error(StatusCode::NOT_FOUND, _) => "missing",
+            DIRECTORY_PENDING => "directory_pending",
+            DIRECTORY_USED => "directory_used",
             Error(StatusCode::CONFLICT, _) => "conflict",
             BUSY => "database_busy",
+            WRITE_TIMEOUT => "write_timeout",
             FULL => "storage_full",
             Error(StatusCode::INTERNAL_SERVER_ERROR, _) => "internal",
             _ => "invalid",
@@ -66,6 +69,16 @@ impl IntoResponse for Error {
     }
 }
 
+pub(crate) const WRITE_TIMEOUT: Error = Error(
+    StatusCode::SERVICE_UNAVAILABLE,
+    "等待写入超时，本次操作未执行，请重试",
+);
+pub(crate) const DIRECTORY_PENDING: Error = Error(
+    StatusCode::CONFLICT,
+    "有未完成的导入正在使用此目录，请解除占用后再移除",
+);
+pub(crate) const DIRECTORY_USED: Error =
+    Error(StatusCode::CONFLICT, "此目录已关联作品集，无法移除");
 pub(crate) const BUSY: Error = Error(StatusCode::SERVICE_UNAVAILABLE, "数据库暂时繁忙");
 pub(crate) const FULL: Error = Error(StatusCode::INSUFFICIENT_STORAGE, "存储空间不足");
 pub(crate) const DATABASE: Error = Error(StatusCode::INTERNAL_SERVER_ERROR, "数据库操作失败");
@@ -100,7 +113,9 @@ impl From<sqlx::Error> for Error {
             sqlx::Error::Io(_) => "io",
             _ => "other",
         };
-        tracing::error!(kind, sqlite_code=?code, "数据库操作失败");
+        if sqlite_error(code) != BUSY {
+            tracing::error!(kind, sqlite_code=?code, "数据库操作失败");
+        }
         if matches!(&e, sqlx::Error::Io(io) if no_space(io)) {
             FULL
         } else {

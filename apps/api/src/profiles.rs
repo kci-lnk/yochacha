@@ -68,8 +68,34 @@ impl Directory {
             Self::Studio => "studio",
         }
     }
+    // Existing IDs stay pinned across renames. A name that was new at scan
+    // time may now resolve to an entry created by a different batch or device.
+    // As in commit, compare names under the directory's NOCASE collation.
+    fn pending(self) -> &'static str {
+        match self {
+            Self::Creator => {
+                "SELECT DISTINCT CASE WHEN j.type='object'
+                        THEN json_extract(j.value,'$.id') ELSE c.id END entity
+                 FROM imports i CROSS JOIN assets a ON a.batch=i.id AND a.owner=i.owner
+                 CROSS JOIN json_each(coalesce(a.pending_creators, json_array(trim(a.pending_creator)))) j
+                 LEFT JOIN creators c ON j.type='text' AND c.owner=i.owner AND c.name=j.value
+                 WHERE i.owner=?1 AND i.state='open'
+                   AND (a.pending_creators IS NOT NULL OR a.pending_creator!='')"
+            }
+            Self::Studio => {
+                "SELECT DISTINCT coalesce(a.pending_studio_id,s.id) entity
+                 FROM imports i CROSS JOIN assets a ON a.batch=i.id AND a.owner=i.owner
+                 LEFT JOIN studios s ON a.pending_studio_id IS NULL AND s.owner=i.owner
+                                     AND s.name=a.pending_studio
+                 WHERE i.owner=?1 AND i.state='open'
+                   AND (a.pending_studio_id IS NOT NULL OR a.pending_studio IS NOT NULL)"
+            }
+        }
+    }
+
     pub async fn list(self, app: &App, u: &User, studio: Option<&str>) -> Result<Vec<SqliteRow>> {
         let column = self.column();
+        let pending = self.pending();
         let totals = match self {
             Self::Creator => "cc.creator entity,count(*) n,count(DISTINCT c.studio) related
                  FROM collections c JOIN collection_creators cc ON cc.collection=c.id WHERE c.owner=?1",
@@ -89,10 +115,11 @@ impl Directory {
             "LEFT JOIN"
         };
         let sql = format!(
-            "SELECT p.id,p.name,p.revision,coalesce(t.n,0) n,coalesce(t.related,0) related,
+            "SELECT p.id,p.name,p.revision,waiting.entity IS NOT NULL pending,coalesce(t.n,0) n,coalesce(t.related,0) related,
              a.id aid,a.x ax,a.y ay,a.zoom az,b.id bid,b.x bx,b.y by,b.zoom bz
            FROM {column}s p
            {join} (SELECT {totals} {scope} GROUP BY entity) t ON t.entity=p.id
+           LEFT JOIN ({pending}) waiting ON waiting.entity=p.id
            LEFT JOIN directory_images a ON a.{column}=p.id AND a.slot='avatar'
            LEFT JOIN directory_images b ON b.{column}=p.id AND b.slot='background'
            WHERE p.owner=?1 ORDER BY p.name"
@@ -108,21 +135,12 @@ impl Directory {
 
     pub async fn remove(self, app: &App, u: &User, id: &str, req: Removal) -> Result<()> {
         let column = self.column();
-        let (reason, unused) = match self {
-            Self::Creator => (
-                "只能移除自己的空目录",
-                "NOT EXISTS(SELECT 1 FROM collection_creators WHERE creator=?2)
-                 AND NOT EXISTS(SELECT 1 FROM assets a, json_tree(a.pending_creators) j
-                     WHERE a.owner=?1 AND a.pending_creators IS NOT NULL AND j.key='id' AND j.value=?2)",
-            ),
-            Self::Studio => (
-                "只能移除自己未使用的厂牌",
-                "NOT EXISTS(SELECT 1 FROM collections WHERE owner=?1 AND studio=?2)
-                 AND NOT EXISTS(SELECT 1 FROM assets WHERE pending_studio_id=?2)",
-            ),
+        let used = match self {
+            Self::Creator => "SELECT 1 FROM collection_creators WHERE creator=?2",
+            Self::Studio => "SELECT 1 FROM collections WHERE owner=?1 AND studio=?2",
         };
         // A legacy client can only confirm deletion of an entry without artwork.
-        let mut tx = app.transaction().await?;
+        let (_guard, mut tx) = app.manual_write("directory.remove").await?;
         u.check()?;
         let sql = format!(
             "SELECT (?3 IS NOT NULL AND revision=?3) OR (?3 IS NULL AND NOT EXISTS(
@@ -136,22 +154,33 @@ impl Directory {
             .fetch_optional(&mut *tx)
             .await?;
         match current {
-            None => return Err(conflict(reason)),
+            None => return Err(conflict("目录不可用，请刷新后再试")),
             Some(false) => return Err(conflict("资料已变更，请刷新后再试")),
             Some(true) => {}
         }
+        // BEGIN IMMEDIATE keeps these checks and the removal atomic.
         let sql = format!(
-            "DELETE FROM {column}s WHERE owner=?1 AND id=?2
-             AND {unused}"
+            "SELECT EXISTS({used}), EXISTS(SELECT 1 FROM ({}) WHERE entity=?2)",
+            self.pending()
         );
-        let deleted = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let (linked, pending) = sqlx::query_as::<_, (bool, bool)>(sqlx::AssertSqlSafe(sql))
             .bind(&u.id)
             .bind(id)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await?;
-        if deleted.rows_affected() == 0 {
-            return Err(conflict(reason));
+        if linked {
+            return Err(crate::http::error::DIRECTORY_USED);
         }
+        if pending {
+            return Err(crate::http::error::DIRECTORY_PENDING);
+        }
+        let sql = format!("DELETE FROM {column}s WHERE owner=?1 AND id=?2 RETURNING id");
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&u.id)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        u.check()?;
         tx.commit().await?;
         Ok(())
     }
@@ -178,7 +207,7 @@ impl Directory {
                 changes.push((slot, edit.prepare(slot == "background").await?));
             }
         }
-        let mut tx = app.transaction().await?;
+        let (_guard, mut tx) = app.manual_write("directory.save").await?;
         u.check()?;
         if !changes.is_empty() {
             // A storage mode change can race a long decode, before session revocation.

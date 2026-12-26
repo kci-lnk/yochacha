@@ -69,7 +69,8 @@ async fn permit(app: &App, tx: &mut Tx<'_>, u: &User, task: String, epoch: i64) 
         end,
         deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(hours as u64 * 3600),
         encrypted: u.encrypted,
-        keys,
+        keys: keys.into(),
+        abandoned: Default::default(),
         cancel: app.fnos.token(&u.id).child_token(),
     })
 }
@@ -100,14 +101,15 @@ pub(super) async fn start(
     }
     let roots = paths::roots(&u.id, epoch).await?;
     // Never hold the global commit gate while contacting the external gateway.
-    let _gate = app.gate.lock().await;
-    if access(&app, &u).await? != epoch {
-        return Err(missing());
-    }
-    if let Some(id) = existing(&app, &u, &req.request).await? {
-        return Ok(Json(Id { id }));
-    }
-    let scan = browse::get(&app, &u, epoch, &req.scan)?;
+    let scan = match browse::get(&app, &u, epoch, &req.scan) {
+        Ok(scan) => scan,
+        Err(err) => {
+            return existing(&app, &u, &req.request)
+                .await?
+                .map(|id| Json(Id { id }))
+                .ok_or(err);
+        }
+    };
     let bytes = req.order.iter().try_fold(0_u64, |total, &index| {
         let item = scan.items.get(index).ok_or_else(|| bad("请求参数无效"))?;
         Ok::<_, crate::http::error::Error>(total.saturating_add(item.size))
@@ -140,7 +142,15 @@ pub(super) async fn start(
         .map(|d| (&d.folder, d))
         .collect();
     let task = id();
-    let mut tx = app.import_transaction(Some(&task), "manifest").await?;
+    let (_guard, mut tx) = app.manual_write("fnos.manifest").await?;
+    if access(&app, &u).await? != epoch {
+        return Err(missing());
+    }
+    if let Some(id) = existing(&app, &u, &req.request).await? {
+        return Ok(Json(Id { id }));
+    }
+    // Another start or revocation may have invalidated this scan in the queue.
+    browse::get(&app, &u, epoch, &req.scan)?;
     let started = std::time::Instant::now();
     sqlx::query("INSERT INTO fnos_tasks(id,owner,request,created,expires,total,state) VALUES(?,?,?,?,0,?,'running')").bind(&task).bind(&u.id).bind(&req.request).bind(now()).bind(req.order.len() as i64).execute(&mut *tx).await?;
     let mut seen = HashSet::new();
@@ -323,11 +333,10 @@ async fn resume(app: &App, u: &User, task: String, retry: Option<String>) -> Rep
         }
         None => None,
     };
-    let _gate = app.gate.lock().await;
+    let (_guard, mut tx) = app.manual_write("fnos.resume").await?;
     if access(app, u).await? != epoch {
         return Err(missing());
     }
-    let mut tx = app.import_transaction(Some(&task), "resume").await?;
     let state: String = sqlx::query_scalar("SELECT state FROM fnos_tasks WHERE id=? AND owner=?")
         .bind(&task)
         .bind(&u.id)
@@ -369,9 +378,8 @@ pub(super) async fn retry(
 }
 #[utoipa::path(post,path="/fnos/imports/{id}/pause",operation_id="pauseFnos",params(("id"=String,Path)),responses((status=200,body=Success)))]
 pub(super) async fn pause(State(app): State<App>, u: User, Path(task): Path<String>) -> Reply {
-    let gate = app.gate.lock().await;
+    let (gate, mut tx) = app.manual_write("fnos.pause").await?;
     access(&app, &u).await?;
-    let mut tx = app.import_transaction(Some(&task), "pause").await?;
     sqlx::query("UPDATE fnos_tasks SET state='paused' WHERE id=? AND owner=? AND state IN ('running','paused') RETURNING id")
         .bind(&task).bind(&u.id).fetch_one(&mut *tx).await?;
     // Exclude commit and source registration while cancelling, but release
@@ -394,9 +402,8 @@ pub(super) async fn pause(State(app): State<App>, u: User, Path(task): Path<Stri
 
 #[utoipa::path(delete,path="/fnos/imports/{id}",operation_id="cancelFnosImport",params(("id"=String,Path)),responses((status=200,body=Success)))]
 pub(super) async fn cancel(State(app): State<App>, u: User, Path(task): Path<String>) -> Reply {
-    let gate = app.gate.lock().await;
+    let (gate, mut tx) = app.manual_write("fnos.cancel").await?;
     access(&app, &u).await?;
-    let mut tx = app.transaction().await?;
     sqlx::query("SELECT id FROM fnos_tasks WHERE id=? AND owner=?")
         .bind(&task)
         .bind(&u.id)

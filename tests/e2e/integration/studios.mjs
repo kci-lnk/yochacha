@@ -13,6 +13,78 @@ try {
   const credentials = { username: "curator", password: password() };
   await a("setup", { ...credentials, locale: "zh-CN", encrypted: false });
   await a("sessions", credentials);
+  const heldCreator = await a("creators", { name: "pending author" });
+  const heldStudio = await a("studios", { name: "pending studio" });
+  const pending = await a("imports", {
+    processing: {},
+    request: password(),
+    items: [
+      {
+        kind: "image",
+        name: "held.png",
+        group: "new:Held",
+        creators: [{ id: heldCreator.id }],
+        studioId: heldStudio.id,
+      },
+    ],
+  });
+  const directories = [
+    ["creators", heldCreator],
+    ["studios", heldStudio],
+  ];
+  for (const [type, entry] of directories) {
+    const [item] = (await a(type)).items;
+    assert.equal(item.count, 0);
+    assert.equal(item.pending, true);
+    const result = await a(
+      type + "/" + entry.id + "?revision=0",
+      undefined,
+      "DELETE",
+      409,
+    );
+    assert.equal(result.code, "directory_pending");
+  }
+  await a("imports/" + pending.id, undefined, "DELETE");
+  for (const [type, entry] of directories) {
+    const [item] = (await a(type)).items;
+    assert.equal(item.id, entry.id);
+    assert.equal(item.pending, undefined);
+    const url = type + "/" + entry.id + "?revision=0";
+    await a(url, undefined, "DELETE");
+    const missing = await a(url, undefined, "DELETE", 409);
+    assert.equal(missing.code, "conflict");
+  }
+  // Names which did not exist when the manifest was submitted can be
+  // created by a separate manual save while the draft is still open.
+  const named = await a("imports", {
+    processing: {},
+    request: password(),
+    items: [
+      {
+        kind: "image",
+        name: "draft.png",
+        group: "new:Later",
+        creators: ["Future Author"],
+        studio: "Future Studio",
+      },
+    ],
+  });
+  for (const [type, name] of [
+    ["creators", "future author"],
+    ["studios", "future studio"],
+  ]) {
+    const { id } = await a(type, { name });
+    const path = type + "/" + id;
+    assert.equal((await a(type)).items[0].pending, true, type);
+    assert.equal(
+      (await a(path + "?revision=0", undefined, "DELETE", 409)).code,
+      "directory_pending",
+    );
+    await a(path, { name: "Different", revision: 0 }, "PATCH");
+    assert.equal((await a(type)).items[0].pending, undefined);
+    await a(path + "?revision=1", undefined, "DELETE");
+  }
+  await a("imports/" + named.id, undefined, "DELETE");
   const firstCreator = await a("creators", {
     name: "First",
     avatar: { data: fixture().toString("base64") },
@@ -58,7 +130,10 @@ try {
   const batch = await a("imports", input);
   assert.equal((await a("imports", input)).id, batch.id);
   assert.equal((await a("studios")).items.length, 1);
-  await a(studio, undefined, "DELETE", 409);
+  assert.equal(
+    (await a(studio, undefined, "DELETE", 409)).code,
+    "directory_pending",
+  );
   // A rename during an interrupted upload must not recreate the old studio
   // or split the directory entered by name from the one selected by ID.
   await a(studio, { name: "Updated Label" }, "PATCH");
@@ -95,7 +170,10 @@ try {
   assert.equal((await list("query=LABEL")).length, 2);
   await a("gallery?" + scope + "&unassignedStudio=true", undefined, "GET", 400);
   await a("gallery?view=assets&" + scope, undefined, "GET", 400);
-  await a(studio, undefined, "DELETE", 409);
+  assert.equal(
+    (await a(studio, undefined, "DELETE", 409)).code,
+    "directory_used",
+  );
   await a(studio, { name: "Renamed" }, "PATCH");
   const path = "collections/" + albums[1].id;
   const saved = await a(path);

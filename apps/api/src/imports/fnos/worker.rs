@@ -1,10 +1,11 @@
 use super::super::{Access, commit, upload};
 use super::{Permit, input, paths::FnosRef};
 use crate::{
-    http::error::{Result, conflict, expired},
+    http::error::{BUSY, Result, conflict, expired},
     state::App,
 };
 use sqlx::Row;
+use tokio::time::{Duration, Instant, sleep};
 
 pub(super) fn launch(app: App, p: Permit) {
     let finished = tokio_util::sync::CancellationToken::new();
@@ -12,6 +13,7 @@ pub(super) fn launch(app: App, p: Permit) {
     app.fnos.running.lock().unwrap().insert(
         p.task.clone(),
         super::Running {
+            waiting_since: None,
             cancel: p.cancel.clone(),
             finished: finished.clone(),
         },
@@ -25,10 +27,7 @@ pub(super) fn launch(app: App, p: Permit) {
             tokio::time::sleep_until(deadline).await;
             stop.cancel()
         });
-        let outcome = process_batches(&app, &p).await;
-        timer.abort();
-        let _gate = app.gate.lock().await;
-        app.fnos.running.lock().unwrap().remove(&p.task);
+        let outcome = run(&app, &p).await;
         let (state, reason) = match outcome {
             Ok(true) => ("partial", None),
             Ok(false) => ("done", None),
@@ -38,27 +37,176 @@ pub(super) fn launch(app: App, p: Permit) {
                 ("blocked", Some(e.1))
             }
         };
-        if let Err(err) =
-            sqlx::query("UPDATE fnos_tasks SET state=?,error=? WHERE id=? AND state='running'")
-                .bind(state)
-                .bind(reason)
-                .bind(&p.task)
-                .execute(&app.db)
-                .await
-        {
-            let error = crate::http::error::Error::from(err);
-            app.fnos
-                .unsaved
-                .lock()
-                .unwrap()
-                .insert(p.task.clone(), reason.unwrap_or(error.1));
-            tracing::warn!(task=%p.task,cause=error.1,"无法保存 fnOS 导入进度");
+        let saved = persist(&app, &p, state, reason).await;
+        timer.abort();
+        let _gate = app.gate.lock().await;
+        app.fnos.running.lock().unwrap().remove(&p.task);
+        if let Err(err) = saved {
+            app.fnos.unsaved.lock().unwrap().insert(
+                p.task.clone(),
+                if state == "waiting" || p.check().is_err() {
+                    None
+                } else {
+                    Some(reason.unwrap_or(err.1))
+                },
+            );
+            tracing::warn!(task=%p.task,cause=err.1,"无法保存 fnOS 导入进度");
         }
         crate::jobs::changed(&app, &p.owner);
         finished.cancel();
     });
 }
+
+fn retry_delay(elapsed: Duration) -> Duration {
+    if elapsed >= Duration::from_secs(60) {
+        Duration::from_secs(10)
+    } else if elapsed >= Duration::from_secs(5) {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_millis(400)
+    }
+}
+
+fn waiting(app: &App, p: &Permit, value: bool) {
+    if let Some(r) = app.fnos.running.lock().unwrap().get_mut(&p.task) {
+        if value == r.waiting_since.is_some() {
+            return;
+        }
+        r.waiting_since = value.then(crate::state::now);
+    }
+    crate::jobs::changed(app, &p.owner);
+}
+
+// Probe for write access before dispatching another batch. A busy database
+// must not cause repeated reads from the NAS or repeated image encodes.
+pub(super) async fn wait_for_writer(app: &App, p: &Permit) -> Result<()> {
+    let start = Instant::now();
+    waiting(app, p, true);
+    loop {
+        p.wait(app, sleep(retry_delay(start.elapsed()))).await?;
+        let _access = p.wait(app, app.backup.access.read()).await?;
+        // Any statement in the probe may see SQLITE_BUSY. A failed probe
+        // should leave the same wait timer running, with no media dispatch.
+        let probe = async {
+            let (_guard, mut tx) = app.import_write("fnos.probe").await?;
+            let active = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM fnos_tasks t JOIN users u ON t.owner=u.id
+                 WHERE t.id=? AND t.owner=? AND t.state='running' AND t.expires=?
+                   AND u.fnos_epoch=? AND (u.admin=1 OR u.fnos_import=1))",
+            )
+            .bind(&p.task)
+            .bind(&p.owner)
+            .bind(p.end)
+            .bind(p.epoch)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.rollback().await?;
+            Ok(active)
+        };
+        let active = match p.wait(app, probe).await? {
+            Err(BUSY) => continue,
+            other => other?,
+        };
+        if !active {
+            return Err(expired());
+        }
+        p.check()?;
+        waiting(app, p, false);
+        tracing::info!(task=%p.task,wait_ms=start.elapsed().as_millis() as u64,"fnOS writer available");
+        return Ok(());
+    }
+}
+
+async fn run(app: &App, p: &Permit) -> Result<bool> {
+    loop {
+        // A failed image cancels its siblings, never the parent authorization.
+        let attempt = Permit {
+            cancel: p.cancel.child_token(),
+            ..p.clone()
+        };
+        let outcome = process_batches(app, &attempt).await;
+        let retry = matches!(outcome, Err(BUSY));
+        let resume = if retry {
+            tracing::warn!(task=%p.task,"fnOS waiting for writer");
+            wait_for_writer(app, p).await
+        } else {
+            Ok(())
+        };
+        let abandoned = std::mem::take(&mut *p.abandoned.lock().unwrap());
+        // During a restore, leave the journal to startup recovery.
+        if !abandoned.is_empty()
+            && let Ok(_access) = app.backup.access.try_read()
+            && !app.backup.paused()
+            && !app.db.is_closed()
+        {
+            crate::objects::discard_abandoned(app, &abandoned).await;
+        }
+        resume?;
+        if !retry {
+            return outcome;
+        }
+        // Re-read open batches and their ready flags. A commit whose reply
+        // was lost is already committed and therefore excluded by the query.
+    }
+}
+
+// Only retry the conditional state update after the last batch. Never
+// restart media processing just because recording the outcome was busy.
+pub(super) async fn persist(
+    app: &App,
+    p: &Permit,
+    state: &str,
+    reason: Option<&str>,
+) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        let saved = async {
+            // A library switch can run between attempts. Never reopen the old
+            // library, or wait for a write lock while holding a restore up.
+            let _access = app.backup.access.try_read().map_err(|_| expired())?;
+            if app.backup.paused() || app.db.is_closed() {
+                return Err(expired());
+            }
+            // The final successful batch normally marks the task done in
+            // its own commit. Do not start a second wait for a no-op update.
+            if state == "done"
+                && !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM fnos_tasks WHERE id=? AND state='running')",
+                )
+                .bind(&p.task)
+                .fetch_one(&app.db)
+                .await?
+            {
+                return Ok(());
+            }
+            let (_guard, mut tx) = app.import_write("fnos.state").await?;
+            sqlx::query("UPDATE fnos_tasks SET state=?,error=? WHERE id=? AND state='running'")
+                .bind(state)
+                .bind(reason)
+                .bind(&p.task)
+                .execute(&mut *tx)
+                .await?;
+            super::Publication::State(&p.task, state)
+                .confirm(app, tx.commit().await)
+                .await
+        }
+        .await;
+        if !matches!(saved, Err(BUSY)) || p.check().is_err() || app.backup.paused() {
+            return saved;
+        }
+        waiting(app, p, true);
+        if p.wait(app, sleep(retry_delay(start.elapsed())))
+            .await
+            .is_err()
+        {
+            return saved;
+        }
+    }
+}
+
+#[tracing::instrument(skip_all, fields(task = %p.task))]
 async fn process_batches(app: &App, p: &Permit) -> Result<bool> {
+    p.check()?;
     let _slot = p
         .wait(app, app.fnos.copying.acquire())
         .await?
@@ -207,12 +355,15 @@ async fn process(
             } else {
                 e.1
             };
+            let (_guard, mut tx) = app.import_write("fnos.failure").await?;
+            p.check()?;
             sqlx::query("UPDATE fnos_items SET reason=? WHERE task=? AND asset=? AND submitted=0")
                 .bind(reason)
                 .bind(&p.task)
                 .bind(a)
-                .execute(&app.db)
+                .execute(&mut *tx)
                 .await?;
+            tx.commit().await?;
             Ok(None)
         }
         Err(e) => {

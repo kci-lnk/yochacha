@@ -2,6 +2,7 @@ use crate::state::App;
 use utoipa_axum::{router::OpenApiRouter, routes};
 mod batch;
 mod commit;
+pub(crate) use commit::pending_destination;
 pub(crate) mod fnos;
 pub(crate) mod settings;
 mod upload;

@@ -1842,6 +1842,7 @@ export interface components {
             count: number;
             id: string;
             name: string;
+            pending?: boolean;
             profile: components["schemas"]["Profile"];
         };
         Creators: {
@@ -2107,6 +2108,11 @@ export interface components {
             copied: number;
             /** Format: int64 */
             created: number;
+            /**
+             * Format: int64
+             * @description Start of the current database wait. Authorization is never extended.
+             */
+            databaseWaitSince?: number | null;
             error?: string | null;
             /** Format: int64 */
             expires: number;
@@ -2635,6 +2641,7 @@ export interface components {
             count: number;
             id: string;
             name: string;
+            pending?: boolean;
             profile: components["schemas"]["Profile"];
         };
         Studios: {

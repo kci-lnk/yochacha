@@ -1054,6 +1054,9 @@
           "name": {
             "type": "string"
           },
+          "pending": {
+            "type": "boolean"
+          },
           "profile": {
             "$ref": "#/components/schemas/Profile"
           }
@@ -2133,6 +2136,14 @@
           "created": {
             "format": "int64",
             "type": "integer"
+          },
+          "databaseWaitSince": {
+            "description": "Start of the current database wait. Authorization is never extended.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "error": {
             "type": [
@@ -4267,6 +4278,9 @@
           },
           "name": {
             "type": "string"
+          },
+          "pending": {
+            "type": "boolean"
           },
           "profile": {
             "$ref": "#/components/schemas/Profile"

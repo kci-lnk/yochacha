@@ -16,8 +16,9 @@ import {
   type FnosFailure,
   type FnosTask,
 } from "@yochacha/api-client";
-import { Notice, Button, HardDrive, ChevronRight } from "@yochacha/ui";
+import { Notice, Button, Clock3, HardDrive, ChevronRight } from "@yochacha/ui";
 import { locale, translate } from "../../locale";
+import { message } from "../../shared/format";
 import { useAction } from "../../shared/useAction";
 
 const props = defineProps<{ history: boolean; pulse: number }>();
@@ -31,6 +32,10 @@ const emit = defineEmits<{
 const rows = shallowRef<FnosTask[]>([]),
   failures = shallowRef<FnosFailure[]>([]);
 const { busy, error, run, submit, submitting } = useAction();
+// Polling may recover from a failed read or a control timeout. Keep the
+// failed action visible until its task changes, but never resubmit a write.
+const failedAction = ref<{ id: string; state: string; message: string }>();
+let retryRead = false;
 const opened = ref(""),
   offset = ref(0),
   failureOffset = ref(0);
@@ -87,6 +92,7 @@ function working(t: FnosTask) {
   );
 }
 function stateLabel(t: FnosTask) {
+  if (t.state === "running" && t.databaseWaitSince) return "正在等待数据库";
   if (t.state === "cancelled" && working(t))
     return "已停止导入，继续处理已提交的文件";
   if (t.state === "done") {
@@ -154,6 +160,7 @@ async function load(at = offset.value): Promise<void> {
     { query: { offset: at, history: props.history } },
     controller.signal,
   ).catch((e: unknown) => {
+    retryRead = !(e instanceof ApiError) || e.status >= 500;
     if (
       !controller.signal.aborted &&
       e instanceof ApiError &&
@@ -169,7 +176,14 @@ async function load(at = offset.value): Promise<void> {
     throw e;
   });
   if (controller.signal.aborted) return;
+  retryRead = false;
   if (at > 0 && !items.length) return load(0);
+  const failed = failedAction.value;
+  if (
+    failed &&
+    !items.some((t) => t.id === failed.id && t.state === failed.state)
+  )
+    failedAction.value = undefined;
   more.value = hasMore;
   if (offset.value !== at) emit("page");
   offset.value = at;
@@ -180,6 +194,7 @@ async function load(at = offset.value): Promise<void> {
   emit("active", items.length > 0);
 }
 function page(at: number) {
+  failedAction.value = undefined;
   details.value = opened.value = "";
   void run(() => load(at));
 }
@@ -192,9 +207,19 @@ function show(id: string, at = 0) {
     failureOffset.value = at;
   });
 }
-function act(fn: () => Promise<unknown>) {
+function act(task: FnosTask, fn: () => Promise<unknown>) {
   void submit(async () => {
-    await fn();
+    failedAction.value = undefined;
+    try {
+      await fn();
+    } catch (e) {
+      failedAction.value = {
+        id: task.id,
+        state: task.state,
+        message: message(e),
+      };
+      return;
+    }
     opened.value = "";
     await load(0);
     emit("refresh");
@@ -225,7 +250,7 @@ onMounted(() => {
   page(0);
   if (props.history) return;
   timer = setInterval(() => {
-    if (!confirming.value && rows.value.some(working) && !error.value)
+    if (!confirming.value && (retryRead || rows.value.some(working)))
       void run(() => load());
   }, 2000);
 });
@@ -243,11 +268,11 @@ onUnmounted(() => {
     <h3 v-if="!history">
       <HardDrive aria-hidden="true" /> {{ $t("fnOS导入") }}
     </h3>
-    <Notice v-if="error" tone="error">
-      {{ $t(error) }}
+    <Notice v-if="error || failedAction" tone="error">
+      {{ $t(error || failedAction?.message || "") }}
       <template #action
         ><Button :disabled="busy" @click="page(offset)">{{
-          $t("重试")
+          $t("刷新")
         }}</Button></template
       >
     </Notice>
@@ -297,7 +322,18 @@ onUnmounted(() => {
       <Notice v-if="t.error" tone="error" compact role="note">{{
         $t(t.error)
       }}</Notice>
-      <small v-if="t.cause === 'storage_full'">{{
+      <Notice
+        v-if="t.state === 'running' && t.databaseWaitSince"
+        :icon="Clock3"
+        >{{
+          $t(
+            Date.now() / 1000 - t.databaseWaitSince >= 60
+              ? "已等待超过 1 分钟，正在降低重试频率，数据库可用后会自动继续。"
+              : "数据库可用后会自动继续，无需手动重试。",
+          )
+        }}</Notice
+      >
+      <small v-else-if="t.cause === 'storage_full'">{{
         $t("请释放空间后重试。")
       }}</small>
       <small v-else-if="t.cause === 'source'">{{
@@ -389,13 +425,13 @@ onUnmounted(() => {
         <Button
           v-if="t.state === 'running'"
           :disabled="busy"
-          @click="act(() => pauseFnos({ id: t.id }))"
+          @click="act(t, () => pauseFnos({ id: t.id }))"
           >{{ $t("暂停导入") }}</Button
         >
         <Button
           v-if="['waiting', 'paused', 'blocked'].includes(t.state)"
           :disabled="busy"
-          @click="act(() => authorizeFnos({ id: t.id }))"
+          @click="act(t, () => authorizeFnos({ id: t.id }))"
           >{{
             $t(
               t.state === "waiting" || t.expires <= Date.now() / 1000
@@ -448,7 +484,7 @@ onUnmounted(() => {
             v-if="t.state === 'partial'"
             :disabled="busy"
             @click="
-              act(() => retryFnos({ id: t.id, body: { asset: f.asset } }))
+              act(t, () => retryFnos({ id: t.id, body: { asset: f.asset } }))
             "
             >{{ $t("重试") }}</Button
           >

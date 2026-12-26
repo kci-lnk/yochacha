@@ -358,11 +358,14 @@ pub async fn reap(app: App) {
             }
         });
         drop(gate);
-        if sqlx::query("DELETE FROM login_sessions WHERE expires<=?")
-            .bind(now())
-            .execute(&app.db)
-            .await
-            .is_err()
+        // Expiry is enforced on access. Defer housekeeping writes during
+        // contention so they do not delay grant expiry or pin the backup lock.
+        if !app.fnos.waiting_for_database()
+            && sqlx::query("DELETE FROM login_sessions WHERE expires<=?")
+                .bind(now())
+                .execute(&app.db)
+                .await
+                .is_err()
         {
             tracing::warn!("登录会话清理失败");
         }
@@ -372,19 +375,21 @@ pub async fn reap(app: App) {
         jobs::expire(&app).await;
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         app.media_activity.maintain(&app).await;
-        if sqlx::query("DELETE FROM zip_downloads WHERE expires<=?")
-            .bind(now())
-            .execute(&app.db)
-            .await
-            .is_err()
+        if !app.fnos.waiting_for_database()
+            && sqlx::query("DELETE FROM zip_downloads WHERE expires<=?")
+                .bind(now())
+                .execute(&app.db)
+                .await
+                .is_err()
         {
             tracing::warn!("下载清单清理失败");
         }
-        if sqlx::query("DELETE FROM organize_receipts WHERE expires<=?")
-            .bind(now())
-            .execute(&app.db)
-            .await
-            .is_err()
+        if !app.fnos.waiting_for_database()
+            && sqlx::query("DELETE FROM organize_receipts WHERE expires<=?")
+                .bind(now())
+                .execute(&app.db)
+                .await
+                .is_err()
         {
             tracing::warn!("整理回执清理失败");
         }

@@ -8,6 +8,63 @@ use axum::extract::{Path, State};
 use sqlx::Row;
 use std::collections::HashMap;
 
+type Group<'a> = (
+    (Option<String>, Vec<CreditInput>, &'a str, u32),
+    Option<&'a str>,
+    Option<&'a str>,
+);
+
+fn encoded_group(key: &Group<'_>) -> crate::http::error::Result<String> {
+    if key.1.is_none() && key.2.is_none() {
+        serde_json::to_string(&key.0)
+    } else {
+        serde_json::to_string(key)
+    }
+    .map_err(|_| denied())
+}
+
+// A single import can span unrelated albums. Rebuild the same destination
+// key as finish() for only the remaining groups of this collection's tasks.
+pub(crate) async fn pending_destination(
+    tx: &mut crate::state::Tx<'_>,
+    owner: &str,
+    cid: &str,
+) -> crate::http::error::Result<bool> {
+    let rows = sqlx::query("SELECT DISTINCT g.grouping target,a.grouping,a.pending_creators,a.pending_creator,
+        a.pending_issue,a.pending_album_category,a.pending_key,coalesce(a.pending_studio_id,s.id) studio
+        FROM fnos_groups g JOIN fnos_items f ON f.task=g.task AND f.submitted=0
+        JOIN assets a ON a.id=f.asset AND a.owner=?2
+        LEFT JOIN studios s ON s.owner=?2 AND s.name=a.pending_studio
+        WHERE g.collection=?1 AND a.grouping!=''")
+        .bind(cid).bind(owner).fetch_all(&mut **tx).await?;
+    for row in rows {
+        let creators = pending_credits(&row)?;
+        let key = (
+            (
+                row.get("studio"),
+                creators.iter().map(CreditInput::key).collect(),
+                row.get("grouping"),
+                row.try_get("pending_issue")?,
+            ),
+            row.get("pending_album_category"),
+            row.get("pending_key"),
+        );
+        if encoded_group(&key)? == row.get::<&str, _>("target") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn pending_credits(r: &sqlx::sqlite::SqliteRow) -> crate::http::error::Result<Vec<CreditInput>> {
+    match r.get::<Option<&str>, _>("pending_creators") {
+        Some(json) => {
+            serde_json::from_str(json).map_err(|_| crate::http::error::bad("请求参数无效"))
+        }
+        None => Ok(credits::names(r.get("pending_creator"))),
+    }
+}
+
 #[utoipa::path(
     post,
     path = "/imports/{batch}/commit",
@@ -56,9 +113,12 @@ pub(super) async fn finish(
     batch: &str,
     review: Option<AudienceReview>,
 ) -> Reply {
-    let _gate = app.gate.lock().await;
+    let (_gate, mut tx) = if u.task().is_some() {
+        app.import_write("fnos.commit").await?
+    } else {
+        app.manual_write("import.commit").await?
+    };
     u.check()?;
-    let mut tx = app.import_transaction(u.task(), "commit").await?;
     let started = std::time::Instant::now();
     let state: String =
         sqlx::query_scalar("SELECT state FROM imports WHERE owner=? AND id=? AND fnos_task IS ?")
@@ -108,12 +168,7 @@ pub(super) async fn finish(
         let a: String = r.get("id");
         let media_key = u.key(&a, r.get("wrapped"))?;
         let group: &str = r.get("grouping");
-        let creators: Vec<CreditInput> = match r.get::<Option<&str>, _>("pending_creators") {
-            Some(json) => {
-                serde_json::from_str(json).map_err(|_| crate::http::error::bad("请求参数无效"))?
-            }
-            None => credits::names(r.get("pending_creator")),
-        };
+        let creators = pending_credits(r)?;
         let issue: u32 = r.try_get("pending_issue")?;
         let studio_id: Option<&str> = r.get("pending_studio_id");
         let studio_name: Option<&str> = r.get("pending_studio");
@@ -149,12 +204,7 @@ pub(super) async fn finish(
             .is_some_and(|id| review.as_ref().is_some_and(|r| r.private.contains(id)));
         if !group.is_empty() && !detach {
             let mapped = if let Some(task) = u.task().filter(|_| !groups.contains_key(&key)) {
-                let key = if category.is_none() && key.2.is_none() {
-                    serde_json::to_string(&key.0)
-                } else {
-                    serde_json::to_string(&key)
-                }
-                .map_err(|_| denied())?;
+                let key = encoded_group(&key)?;
                 let cid = sqlx::query_scalar::<_, String>(
                     "SELECT collection FROM fnos_groups WHERE task=? AND grouping=?",
                 )
@@ -291,8 +341,10 @@ pub(super) async fn finish(
         .await?;
     }
     u.check()?;
-    tx.commit().await?;
     if let Some(task) = u.task() {
+        super::fnos::Publication::Batch(batch)
+            .confirm(app, tx.commit().await)
+            .await?;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         if elapsed_ms >= 500 || rows.len() >= 1000 {
             tracing::info!(
@@ -303,6 +355,8 @@ pub(super) async fn finish(
                 "fnOS batch commit"
             );
         }
+    } else {
+        tx.commit().await?;
     }
     app.grants.write().await.extend(grants);
     if !published.is_empty() {

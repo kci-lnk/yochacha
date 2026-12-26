@@ -341,3 +341,153 @@ test("头像和背景图仅在保存后生效，裁剪、目录布局与跨厂�
     await s.close();
   }
 });
+
+test("待导入目录解除占用后仍需手动确认，保留编辑草稿", async ({ page }) => {
+  const s = await server(0);
+  const a = client(s.base);
+  const button = (name) =>
+    page.getByRole("button", { name, exact: true }).first();
+  try {
+    const login = { username: "owner", password: password() };
+    await a("setup", { locale: "zh-CN", ...login, encrypted: false });
+    await a("sessions", login);
+    await page.request.post(s.base + "/api/sessions", {
+      headers: { "x-yochacha": "1" },
+      data: await loginBody(s.base, login),
+    });
+    const creator = await a("creators", { name: "晴空" });
+    await page.goto(s.base + "/creators");
+    await page.locator(".directory a", { hasText: "晴空" }).click();
+    await button("编辑").click();
+    const field = page.getByLabel("创作者名称", { exact: true });
+    await field.fill("草稿");
+    await button("移除空目录").click();
+    const review = page.getByRole("alertdialog");
+    const remove = review.getByRole("button", { name: "移除空目录" });
+    const batch = await a("imports", {
+      processing: {},
+      request: password(),
+      items: [
+        {
+          kind: "image",
+          name: "held.png",
+          group: "new:Held",
+          creators: [{ id: creator.id }],
+        },
+      ],
+    });
+    let writes = 0;
+    page.on("request", (request) => {
+      if (request.method() === "DELETE") writes++;
+    });
+    await remove.click();
+    await expect(review).toContainText("有未完成的导入正在使用此目录");
+    await expect(page.getByText(/有未完成的导入正在使用此目录/)).toHaveCount(1);
+    await expect(remove).toBeDisabled();
+    await a("imports/" + batch.id, undefined, "DELETE");
+    await expect(remove).toBeEnabled();
+    await expect(review).toContainText("目录状态已更新，请重新确认移除");
+    expect(writes).toBe(1);
+    expect((await a("creators")).items[0].name).toBe("晴空");
+    await expect(field).toHaveValue("草稿");
+    await remove.click();
+    await expect(review).toHaveCount(0);
+    expect(writes).toBe(2);
+    expect((await a("creators")).items).toEqual([]);
+  } finally {
+    await s.close();
+  }
+});
+
+test("厂牌保存超时保留草稿，响应丢失后仅核对厂牌和作品集", async ({ page }) => {
+  const s = await server(0),
+    a = client(s.base);
+  const button = (name) =>
+    page.getByRole("button", { name, exact: true }).first();
+  try {
+    const login = { username: "owner", password: password() };
+    await a("setup", { locale: "zh-CN", ...login, encrypted: false });
+    await a("sessions", login);
+    await page.request.post(s.base + "/api/sessions", {
+      headers: { "x-yochacha": "1" },
+      data: await loginBody(s.base, login),
+    });
+    const album = await a("collections", {
+      title: "独立作品",
+      studio: "原厂牌",
+    });
+    await page.goto(s.base + "/creators");
+    await button("按厂牌").click();
+    await button("新建厂牌").click();
+    const field = page.getByLabel("厂牌名称", { exact: true });
+    await field.fill("测试厂牌");
+    const choose = page.waitForEvent("filechooser");
+    await button("上传头像").click();
+    await (
+      await choose
+    ).setFiles({ name: "test.png", mimeType: "image/png", buffer: fixture() });
+    await page.getByLabel("缩放", { exact: true }).fill("150");
+    await button("完成").click();
+    const pending = Promise.withResolvers();
+    const bodies = [];
+    await page.route("**/api/studios", async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      bodies.push(route.request().postDataJSON());
+      if (bodies.length === 1) return pending.resolve(route);
+      const result = await route.fetch();
+      expect(result.ok()).toBe(true);
+      await route.abort("failed");
+    });
+    await button("保存").click();
+    const first = await pending.promise;
+    await expect(
+      page.getByText("正在等待保存结果，请勿重复提交"),
+    ).toBeVisible();
+    await expect(page.locator(".profile-actions [type=submit]")).toBeDisabled();
+    await first.fulfill({
+      status: 503,
+      json: {
+        code: "write_timeout",
+        message: "等待写入超时，本次操作未执行，请重试",
+      },
+    });
+    await expect(page.getByText(/本次操作未执行/)).toBeVisible();
+    await expect(field).toHaveValue("测试厂牌");
+    await button("保存").click();
+    await expect(page.getByText(/已找到同名记录/)).toBeVisible();
+    await expect(page.getByText(/本次操作未执行/)).toHaveCount(0);
+    expect(bodies.length).toBe(2);
+    expect(bodies[1]).toEqual(bodies[0]);
+    expect(bodies[1].avatar.zoom).toBe(150);
+    expect(
+      (await a("studios")).items.filter((x) => x.name === "测试厂牌"),
+    ).toHaveLength(1);
+    const path = "/collections/" + album.id;
+    await page.goto(s.base + path + "/edit");
+    let deletes = 0,
+      checks = 0;
+    await page.route("**/api" + path + "*", async (route) => {
+      if (route.request().method() !== "DELETE") {
+        if (deletes) checks++;
+        return route.continue();
+      }
+      deletes++;
+      const result = await route.fetch();
+      expect(result.ok()).toBe(true);
+      await route.abort("failed");
+    });
+    await button("解散作品集").click();
+    await page
+      .getByRole("alertdialog")
+      .getByRole("button", { name: "解散作品集" })
+      .click();
+    await expect(
+      page.getByText(/作品集已不可用，请返回图库核对/),
+    ).toBeVisible();
+    expect(deletes).toBe(1);
+    expect(checks).toBeGreaterThan(0);
+    expect((await a("collections")).items).toHaveLength(0);
+  } finally {
+    await s.close();
+  }
+});

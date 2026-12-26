@@ -1,5 +1,10 @@
 import { listCreators, listStudios, type Studio } from "@yochacha/api-client";
-import { getCollection, deleteCollection } from "@yochacha/api-client";
+import { checkedWrite } from "../../shared/writeFeedback";
+import {
+  ApiError,
+  getCollection,
+  deleteCollection,
+} from "@yochacha/api-client";
 import { computed, reactive, ref, shallowRef, watch } from "vue";
 import { useAction } from "../../shared/useAction";
 import { type Collection, type Card, type Creator } from "@yochacha/api-client";
@@ -202,10 +207,24 @@ export function useCollectionEditor(id: string) {
     let done = false;
     await run(async () => {
       if (!detail.value) return;
-      await deleteCollection({
-        id,
-        query: { deleteExclusiveAtRevision: detail.value.revision },
-      });
+      const revision = detail.value.revision;
+      await checkedWrite(
+        () =>
+          deleteCollection({
+            id,
+            query: { deleteExclusiveAtRevision: revision },
+          }),
+        async () => {
+          try {
+            const next = await getCollection({ id });
+            if (next.revision !== revision) stale.value = true;
+          } catch (e) {
+            if (e instanceof ApiError && e.status === 404)
+              return "作品集已不可用，请返回图库核对";
+            throw e;
+          }
+        },
+      );
       detail.value = undefined;
       done = true;
     });
